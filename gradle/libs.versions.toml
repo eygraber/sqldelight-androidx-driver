@@ -11,9 +11,9 @@ atomicfu = "0.33.0"
 
 cashapp-sqldelight = "2.4.1"
 
-conventions = "0.0.105"
+conventions = "0.0.106"
 
-detekt = "2.0.0-alpha.6"
+detekt = "2.0.0-alpha.7"
 
 dokka = "2.3.0"
 
