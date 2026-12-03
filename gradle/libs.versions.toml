@@ -11,13 +11,13 @@ atomicfu = "0.33.0"
 
 cashapp-sqldelight = "2.4.1"
 
-conventions = "0.0.106"
+conventions = "0.0.107"
 
 detekt = "2.0.0-alpha.7"
 
 dokka = "2.3.0"
 
-kotlin = "2.4.21"
+kotlin = "2.5.0"
 kotlinx-browser = "0.6.1"
 kotlinx-coroutines = "1.11.0"
 

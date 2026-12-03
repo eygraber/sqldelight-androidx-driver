@@ -146,7 +146,7 @@ abstract class AndroidxSqliteCreationTest {
         onUpdate = onUpdate,
         onOpen = onOpen,
         migrateEmptySchema = migrateEmptySchema,
-      ).apply {
+      ).run {
         test()
         close()
       }

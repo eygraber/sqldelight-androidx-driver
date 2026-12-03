@@ -132,7 +132,7 @@ abstract class AndroidxSqliteConcurrencyTest {
         onCreate = onCreate,
         onUpdate = onUpdate,
         onOpen = onOpen,
-      ).apply {
+      ).run {
         test()
         close()
       }
