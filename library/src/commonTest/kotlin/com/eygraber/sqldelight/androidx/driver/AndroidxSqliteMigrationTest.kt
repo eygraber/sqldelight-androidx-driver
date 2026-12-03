@@ -148,7 +148,7 @@ abstract class AndroidxSqliteMigrationTest {
         onUpdate = onUpdate,
         onOpen = onOpen,
         migrateEmptySchema = migrateEmptySchema,
-      ).apply {
+      ).run {
         test()
         close()
       }

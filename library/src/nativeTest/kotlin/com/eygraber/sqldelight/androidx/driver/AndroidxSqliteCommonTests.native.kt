@@ -56,7 +56,7 @@ actual suspend inline fun <T> assertChecksThreadConfinement(
       }
       semaphore.value = 1
     }
-    worker.requestTermination()
+    val _ = worker.requestTermination()
   }
 
   while(semaphore.value == 0) {
