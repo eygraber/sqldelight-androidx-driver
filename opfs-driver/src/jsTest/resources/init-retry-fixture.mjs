@@ -12,6 +12,7 @@ export function createInitRetryFixture(source, mode, options = {}) {
     const state = self.fixture;
     state.imports++;
     self.postMessage({fixtureEvent: 'import', url: import.meta.url});
+    if (state.holdImport) await new Promise(resolve => { state.releaseImport = resolve; });
     if (state.imports <= state.importFailures) throw new Error('fixture import failed');
     export default function () {
       state.factories++;
@@ -27,32 +28,71 @@ export function createInitRetryFixture(source, mode, options = {}) {
           return Promise.reject(error);
         }
         const util = {
-          OpfsSAHPoolDb: class { close() {} },
+          OpfsSAHPoolDb: class {
+            close() {}
+            prepare(sql) {
+              return {
+                columnCount: 0, reset() {}, clearBindings() {}, bind() {}, finalize() {},
+                step() {
+                  if (sql === 'INSERT INTO fixture VALUES (1)') {
+                    state.writes++;
+                    self.postMessage({fixtureEvent: 'write'});
+                  }
+                  return false;
+                }
+              };
+            }
+          },
           pauseVfs() { self.postMessage({fixtureEvent: 'pause-vfs'}); },
           unpauseVfs() { return Promise.resolve(); }
         };
         if (state.holdPool) return new Promise(resolve => { state.releasePool = () => resolve(util); });
         return Promise.resolve(util);
       };
-      const factory = { installOpfsSAHPoolVfs: install, capi: { sqlite3_get_autocommit: () => 1 } };
-      if (state.holdFactory) return new Promise(resolve => { state.releaseFactory = () => resolve(factory); });
+      const factory = { installOpfsSAHPoolVfs: install, capi: { sqlite3_get_autocommit: () => 1, sqlite3_bind_parameter_count: () => 0 } };
+      if (state.holdFactory) return new Promise((resolve, reject) => {
+        state.releaseFactory = () => state.rejectHeldFactory ? reject(new Error('fixture wasm failed')) : resolve(factory);
+      });
       return Promise.resolve(factory);
     }
   `;
   const moduleUrl = URL.createObjectURL(new Blob([moduleSource], {type: 'text/javascript'}));
   const prelude = `
     self.fixture = ${JSON.stringify({importFailures: 0, factoryFailures: 0, poolFailures: 0,
-      timerCapMs: 25, timerFloorMs: 0, imports: 0, factories: 0, pools: 0, wasmFetches: 0, ...options})};
+      timerCapMs: 25, timerFloorMs: 0, imports: 0, factories: 0, pools: 0, wasmFetches: 0, writes: 0, ...options})};
     const nativeSetTimeout = self.setTimeout.bind(self);
     self.setTimeout = (callback, delay) => {
       self.postMessage({fixtureEvent: 'retry', delay});
       return nativeSetTimeout(callback, Math.max(self.fixture.timerFloorMs, Math.min(delay, self.fixture.timerCapMs)));
     };
+    const nativeRequestLock = self.navigator.locks.request.bind(self.navigator.locks);
+    self.navigator.locks.request = (name, ...args) => {
+      const callback = args.pop();
+      return nativeRequestLock(name, ...args, lock => {
+        if (name === 'sqldelight-androidx-opfs-leader' && lock) {
+          self.postMessage({fixtureEvent: 'leader-lock'});
+        }
+        return callback(lock);
+      });
+    };
     const NativeBroadcastChannel = self.BroadcastChannel;
+    self.fixture.heldResponses = [];
+    self.fixture.releaseResponses = () => {
+      self.fixture.holdSharedResponses = false;
+      self.fixture.heldResponses.splice(0).forEach(send => send());
+    };
     self.BroadcastChannel = class extends NativeBroadcastChannel {
+      postMessage(data) {
+        if (self.fixture.holdSharedResponses && data.kind === 'response') {
+          self.fixture.heldResponses.push(() => super.postMessage(data));
+          self.postMessage({fixtureEvent: 'response-held'});
+        } else super.postMessage(data);
+      }
       addEventListener(type, listener) {
         super.addEventListener(type, event => {
-          if (self.fixture.holdSharedRequests && event.data.kind === 'request') {
+          if (event.data.kind === 'fixture-barrier') {
+            self.postMessage({fixtureEvent: 'broadcast-barrier'});
+          } else if (self.fixture.holdSharedRequests && event.data.kind === 'request') {
             self.postMessage({fixtureEvent: 'forwarded'});
           } else listener(event);
         });
@@ -91,13 +131,17 @@ export function createInitRetryFixture(source, mode, options = {}) {
       if (data.fixtureConfig) {
         Object.assign(self.fixture, data.fixtureConfig);
         self.postMessage({fixtureEvent: 'configured'});
+      } else if (data.fixtureReleaseImport) {
+        self.fixture.releaseImport();
+      } else if (data.fixtureReleaseResponses) {
+        self.fixture.releaseResponses();
       } else if (data.fixtureReleaseFactory) {
         self.fixture.releaseFactory();
       } else if (data.fixtureReleasePool) {
         self.fixture.releasePool();
       } else if (data.fixtureStats) {
         self.postMessage({fixtureEvent: 'stats', imports: self.fixture.imports,
-          factories: self.fixture.factories, pools: self.fixture.pools, wasmFetches: self.fixture.wasmFetches});
+          factories: self.fixture.factories, pools: self.fixture.pools, wasmFetches: self.fixture.wasmFetches, writes: self.fixture.writes});
       } else handler(event);
     };
   `;
@@ -122,17 +166,35 @@ export function createInitRetryFixture(source, mode, options = {}) {
     return new Promise(resolve => waiting.push({matches, resolve}));
   };
   let id = 0;
+  const request = data => {
+    const requestId = ++id;
+    worker.postMessage({id: requestId, data});
+    return next(data => data.id === requestId);
+  };
   return {
     event: name => next(data => data.fixtureEvent === name),
     control: name => next(data => data[name] !== undefined),
-    open() {
-      const requestId = ++id;
-      worker.postMessage({id: requestId, data: {cmd: 'open', fileName: 'fixture.db'}});
-      return next(data => data.id === requestId);
+    open() { return request({cmd: 'open', fileName: 'fixture.db'}); },
+    async prepareWrite() {
+      const opened = await request({cmd: 'open', fileName: 'fixture.db'});
+      const prepared = await request({cmd: 'prepare', databaseId: opened.data.databaseId,
+        sql: 'INSERT INTO fixture VALUES (1)'});
+      return prepared.data.statementId;
+    },
+    write(statementId) { return request({cmd: 'step', statementId, bindings: []}); },
+    async staleFailure() {
+      const channel = new BroadcastChannel('sqldelight-androidx-opfs');
+      channel.postMessage({kind: 'leader-init-failed', leaderId: 'stale-candidate', error: 'stale failure'});
+      // BroadcastChannel preserves this sender's order, so this proves the failure was delivered.
+      channel.postMessage({kind: 'fixture-barrier'});
+      await next(data => data.fixtureEvent === 'broadcast-barrier');
+      channel.close();
     },
     pause() { worker.postMessage({__opfsPause: true}); },
     resume() { worker.postMessage({__opfsResume: true}); },
     close() { worker.postMessage({__opfsClose: true}); },
+    releaseImport() { worker.postMessage({fixtureReleaseImport: true}); },
+    releaseResponses() { worker.postMessage({fixtureReleaseResponses: true}); },
     releaseFactory() { worker.postMessage({fixtureReleaseFactory: true}); },
     releasePool() { worker.postMessage({fixtureReleasePool: true}); },
     async configure(config) {

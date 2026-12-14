@@ -297,10 +297,6 @@ internal fun bcLeaderChanged(leaderId: String): dynamic = js(
   """({ kind: 'leader-changed', leaderId: leaderId })""",
 )
 
-internal fun bcLeaderInitFailed(leaderId: String, error: String): dynamic = js(
-  """({ kind: 'leader-init-failed', leaderId: leaderId, error: error })""",
-)
-
 internal fun bcWhoIsLeader(followerId: String): dynamic = js(
   """({ kind: 'who-is-leader', followerId: followerId })""",
 )

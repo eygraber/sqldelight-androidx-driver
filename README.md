@@ -872,8 +872,11 @@ failure cannot prevent recovery. A successful import is reused when retrying WAS
 If initialization still fails, pending database calls receive the error. Normal OPFS contention
 in `PauseOnHidden` keeps calls queued until the other tab releases its handles. `Single` retries
 on the next call; `PauseOnHidden` retries while visible and cancels backoff when paused; `Shared` releases
-the owner lock so another tab can take over, then rejoins the election. Closing cancels backoff
-and waits for any active initialization to settle before releasing handles.
+the owner lock so another tab can take over, and rejoins the election on the next local call.
+A failed candidate does not reject another tab's requests. Pause and close detach from pending
+module imports and WASM preparation immediately. Late results are cached without claiming pool
+handles; a later resume can reuse them. Pool installation and unpause must still settle before
+handles can be released.
 
 ### Bringing your own worker
 

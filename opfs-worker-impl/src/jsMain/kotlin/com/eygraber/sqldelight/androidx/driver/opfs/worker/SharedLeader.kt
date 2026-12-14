@@ -274,23 +274,31 @@ private fun setupFollower() {
   bc?.postMessage(bcWhoIsLeader(tabId))
 }
 
-private fun attemptLeaderLock() {
+internal fun ensureSharedLeader() {
+  if(leaderLock != null || closeRequested) return
+  if(queuedDriverMessages.isNotEmpty() || pendingLeaderResponses.isNotEmpty()) {
+    attemptLeaderLock(requireCalls = true)
+  }
+}
+
+private fun attemptLeaderLock(requireCalls: Boolean = false) {
   leaderLock = requestLock(
     name = "sqldelight-androidx-opfs-leader",
     onAcquired = {
-      if(!closeRequested) {
-        ensureLocalSqlite(
+      when {
+        closeRequested -> Unit
+        requireCalls && queuedDriverMessages.isEmpty() && pendingLeaderResponses.isEmpty() -> {
+          // A healthy leader may have served these calls while this lock request was queued.
+          leaderLock?.release()
+          leaderLock = null
+        }
+        else -> ensureLocalSqlite(
           onDone = ::setupLeader,
           onError = ::onSharedInitFailed,
         )
       }
     },
-    onFailure = { err ->
-      if(!closeRequested) {
-        consoleErrorWith("sqldelight-androidx-opfs-worker: leader lock failed", err)
-        setTimeout(250) { attemptLeaderLock() }
-      }
-    },
+    onFailure = ::onSharedInitFailed,
   )
 }
 
@@ -301,11 +309,10 @@ private fun onSharedInitFailed(err: dynamic) {
   failPendingLeaderResponses(errorMessage(err))
   knownLeaderId = null
   acceptingDriverMessages = false
-  bc?.postMessage(bcLeaderInitFailed(tabId, errorMessage(err)))
-  // Yield to another candidate before retrying; a broken owner must not pin the leader lock.
+  // Fail only this worker's calls. Other candidates already have lock requests queued and
+  // must keep their requests until a healthy leader takes over. A new local call can retry.
   leaderLock?.release()
   leaderLock = null
-  setTimeout(250) { if(!closeRequested) attemptLeaderLock() }
 }
 
 internal fun setupSharedMode() {
@@ -377,14 +384,6 @@ private fun handleSharedMessage(channel: BroadcastChannelLike, e: MessageEventLi
           drainQueuedDriverMessages()
         }
       }
-    kind == "leader-init-failed" && !isLeader -> {
-      failQueuedDriverMessages(m.error)
-      failPendingLeaderResponses(m.error.unsafeCast<String>())
-      knownLeaderId = null
-      acceptingDriverMessages = false
-      // A healthy candidate may already have announced itself on a different channel sender.
-      setupFollower()
-    }
     kind == "who-is-leader" && isLeader ->
       channel.postMessage(bcLeaderChanged(tabId))
     kind == "retry-pending" ->

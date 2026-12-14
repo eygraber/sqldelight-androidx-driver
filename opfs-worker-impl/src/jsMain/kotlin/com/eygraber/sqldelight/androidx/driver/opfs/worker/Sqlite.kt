@@ -6,6 +6,11 @@ private const val INIT_INTERRUPTED = "SQLite initialization interrupted."
 private var localSqliteInitInFlight = false
 private val localSqliteInitWaiters = mutableListOf<Pair<() -> Unit, (dynamic) -> Unit>>()
 private var localSqliteRetryTimer: Int? = null
+
+// Preparation has no SAH handles. Keep its underlying promise single-flight even when a
+// pause detaches its waiters; a later resume can join it instead of creating another instance.
+private var preparationInFlight = false
+
 private var sqlite3Module: dynamic = null
 private var nextImportId = 0
 
@@ -19,6 +24,7 @@ internal fun ensureLocalSqlite(onDone: () -> Unit, onError: (dynamic) -> Unit) {
   localSqliteInitWaiters.add(onDone to onError)
   if(localSqliteInitInFlight) return
   localSqliteInitInFlight = true
+  if(preparationInFlight) return
   when {
     sqlite3 != null -> installPool(0)
     sqlite3Module != null -> installFactory(0)
@@ -26,13 +32,18 @@ internal fun ensureLocalSqlite(onDone: () -> Unit, onError: (dynamic) -> Unit) {
   }
 }
 
-// An active import/install must settle before handles can safely be released. A backoff timer
-// holds no handles, so a pause or close can cancel it and settle the chain immediately.
-internal fun cancelLocalSqliteRetry() {
-  val timer = localSqliteRetryTimer ?: return
-  clearTimeout(timer)
-  localSqliteRetryTimer = null
-  finishLocalSqliteInitFailure(INIT_INTERRUPTED)
+// Import/WASM preparation cannot claim pool handles, so pause/close can detach immediately.
+// Their eventual callbacks only cache the result, unless a new resume has joined the promise.
+// An active pool installation must still settle before acknowledging: it can claim SAH handles.
+internal fun cancelLocalSqliteInit() {
+  val timer = localSqliteRetryTimer
+  if(timer != null) {
+    clearTimeout(timer)
+    localSqliteRetryTimer = null
+  }
+  if(localSqliteInitInFlight && (timer != null || preparationInFlight)) {
+    finishLocalSqliteInitFailure(INIT_INTERRUPTED)
+  }
 }
 
 private fun initInterrupted(): Boolean = pendingPause || closeRequested
@@ -47,13 +58,18 @@ private fun importSqlite3(attempt: Int) {
   // Failed dynamic imports can remain in the browser's module map. Fragments give retries
   // fresh module identities while preserving HTTP caching; IDs also stay unique after resume.
   val importUrl = if(importId == 0) url else "$url${if('#' in url) '-' else '#'}retry$importId"
+  preparationInFlight = true
   thenAccept(
     dynamicImport(importUrl),
     { mod ->
+      preparationInFlight = false
       sqlite3Module = mod
-      installFactory(0)
+      if(localSqliteInitInFlight) installFactory(0)
     },
-    { err -> retryInit(attempt, err) { importSqlite3(attempt + 1) } },
+    { err ->
+      preparationInFlight = false
+      if(localSqliteInitInFlight) retryInit(attempt, err) { importSqlite3(attempt + 1) }
+    },
   )
 }
 
@@ -62,13 +78,18 @@ private fun installFactory(attempt: Int) {
     finishLocalSqliteInitFailure(INIT_INTERRUPTED)
     return
   }
+  preparationInFlight = true
   thenAccept(
     installSqlite3(sqlite3Module, initData.wasmUrl.unsafeCast<String>()),
     { factory ->
+      preparationInFlight = false
       sqlite3 = factory
-      installPool(0)
+      if(localSqliteInitInFlight) installPool(0)
     },
-    { err -> retryInit(attempt, err) { installFactory(attempt + 1) } },
+    { err ->
+      preparationInFlight = false
+      if(localSqliteInitInFlight) retryInit(attempt, err) { installFactory(attempt + 1) }
+    },
   )
 }
 

@@ -39,7 +39,7 @@ private fun requestClose() {
     multiTabMode == "PauseOnHidden" -> finishClose()
     else -> whenLocalSqliteInitSettled(::finishClose)
   }
-  cancelLocalSqliteRetry()
+  cancelLocalSqliteInit()
 }
 
 private fun finishClose() {
@@ -197,13 +197,11 @@ private fun onInit(init: dynamic) {
 
 private fun onPauseRequested() {
   when {
-    // The resume chain is mid-flight and will claim SAH handles when it settles. Defer the
-    // pause work AND the ack until then — the orchestrator releases the Web Lock on ack, and
-    // releasing it before our handles are actually released would let another tab claim the
-    // pool while we're claiming it too.
+    // Preparation can detach immediately. If pool installation or unpause is active, defer
+    // the ack until its handles have been released, before yielding the foreground Web Lock.
     multiTabMode == "PauseOnHidden" && pauseState == PauseState.Resuming -> {
       pendingPause = true
-      cancelLocalSqliteRetry()
+      cancelLocalSqliteInit()
     }
     multiTabMode == "PauseOnHidden" && pauseState == PauseState.Live ->
       if(anyLocalDbInTransaction()) pendingPause = true else completePause()
@@ -243,8 +241,10 @@ private fun onResumeRequested() {
 
 private fun routeOrQueueDriverMessage(e: MessageEventLike) {
   when {
-    multiTabMode == "Shared" ->
+    multiTabMode == "Shared" -> {
       if(acceptingDriverMessages) routeDriverMessage(e) else queuedDriverMessages.add(e)
+      ensureSharedLeader()
+    }
     multiTabMode == "PauseOnHidden" ->
       if(pauseState != PauseState.Live) pausedQueue.add(e) else routeDriverMessage(e)
     poolUtil == null -> {

@@ -5,6 +5,7 @@ package com.eygraber.sqldelight.androidx.driver.opfs
 import com.eygraber.sqldelight.androidx.driver.opfs.generated.OPFS_WORKER_SOURCE
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.await
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
@@ -31,6 +32,12 @@ private external interface InitRetryFixture {
   fun pause()
   fun resume()
   fun close()
+  fun releaseImport()
+  fun releaseResponses()
+  fun configure(config: dynamic): Promise<dynamic>
+  fun prepareWrite(): Promise<dynamic>
+  fun write(statementId: Int): Promise<dynamic>
+  fun staleFailure(): Promise<dynamic>
   fun releaseFactory()
   fun releasePool()
   fun dispose()
@@ -168,15 +175,16 @@ class OpfsWorkerInitRetryTest {
     }
 
   @Test
-  fun pauseDuringFactoryInstallWaitsForSettlementAndAvoidsClaimingHandles() =
+  fun pauseDuringFactoryInstallAcknowledgesBeforeSettlementAndResumeJoinsIt() =
     withWorker("PauseOnHidden", js("({holdFactory: true})")) { worker ->
       worker.resume()
       worker.event("factory").awaitDynamic()
       worker.pause()
-      worker.releaseFactory()
       awaitPromptAck(worker, "__opfsPausedAck")
       assertEquals(0, worker.stats().awaitDynamic().pools as Int)
       worker.resume()
+      assertEquals(1, worker.stats().awaitDynamic().factories as Int)
+      worker.releaseFactory()
       worker.control("__opfsResumedAck").awaitDynamic()
       assertEquals(1, worker.stats().awaitDynamic().factories as Int)
     }
@@ -238,14 +246,119 @@ class OpfsWorkerInitRetryTest {
     }
 
   @Test
-  fun sharedModeFailsFollowersAndYieldsToAHealthyCandidate() =
+  fun pauseDuringImportAcknowledgesBeforeSettlementAndDoesNotInstallWhilePaused() =
+    withWorker("PauseOnHidden", js("({holdImport: true})")) { worker ->
+      val pending = worker.open()
+      worker.resume()
+      worker.event("import").awaitDynamic()
+      worker.pause()
+      awaitPromptAck(worker, "__opfsPausedAck")
+      worker.releaseImport()
+      val stats = worker.stats().awaitDynamic()
+      assertEquals(0, stats.factories as Int)
+      assertEquals(0, stats.pools as Int)
+      worker.resume()
+      worker.control("__opfsResumedAck").awaitDynamic()
+      assertNotNull(pending.awaitDynamic().data)
+      assertEquals(1, worker.stats().awaitDynamic().imports as Int)
+    }
+
+  @Test
+  fun resumeDuringImportJoinsThePendingPreparation() =
+    withWorker("PauseOnHidden", js("({holdImport: true})")) { worker ->
+      worker.resume()
+      worker.event("import").awaitDynamic()
+      worker.pause()
+      awaitPromptAck(worker, "__opfsPausedAck")
+      worker.resume()
+      assertEquals(1, worker.stats().awaitDynamic().imports as Int)
+      worker.releaseImport()
+      worker.control("__opfsResumedAck").awaitDynamic()
+      assertEquals(1, worker.stats().awaitDynamic().factories as Int)
+    }
+
+  @Test
+  fun factoryCompletingWhilePausedDoesNotClaimPoolHandles() =
+    withWorker("PauseOnHidden", js("({holdFactory: true})")) { worker ->
+      worker.resume()
+      worker.event("factory").awaitDynamic()
+      worker.pause()
+      awaitPromptAck(worker, "__opfsPausedAck")
+      worker.releaseFactory()
+      assertEquals(0, worker.stats().awaitDynamic().pools as Int)
+      worker.resume()
+      worker.control("__opfsResumedAck").awaitDynamic()
+      assertEquals(1, worker.stats().awaitDynamic().factories as Int)
+    }
+
+  @Test
+  fun preparationFailureAfterPauseDoesNotStartBackgroundRetries() =
+    withWorker("PauseOnHidden", js("({holdFactory: true})")) { worker ->
+      worker.resume()
+      worker.event("factory").awaitDynamic()
+      worker.pause()
+      awaitPromptAck(worker, "__opfsPausedAck")
+      worker.configure(js("({rejectHeldFactory: true})")).awaitDynamic()
+      worker.releaseFactory()
+      delay(100)
+      assertEquals(1, worker.stats().awaitDynamic().factories as Int)
+      worker.configure(js("({holdFactory: false})")).awaitDynamic()
+      worker.resume()
+      worker.control("__opfsResumedAck").awaitDynamic()
+      assertEquals(2, worker.stats().awaitDynamic().factories as Int)
+    }
+
+  @Test
+  fun closeDuringImportAcknowledgesBeforeSettlementAndNeverInstalls() =
+    withWorker(options = js("({holdImport: true})")) { worker ->
+      val pending = worker.open()
+      worker.event("import").awaitDynamic()
+      worker.close()
+      awaitPromptAck(worker, "__opfsClosedAck")
+      assertEquals("The OPFS worker is closed.", pending.awaitDynamic().error as String)
+      worker.releaseImport()
+      val stats = worker.stats().awaitDynamic()
+      assertEquals(0, stats.factories as Int)
+      assertEquals(0, stats.pools as Int)
+    }
+
+  @Test
+  fun closeDuringFactoryPreparationAcknowledgesBeforeSettlement() =
+    withWorker(options = js("({holdFactory: true})")) { worker ->
+      val pending = worker.open()
+      worker.event("factory").awaitDynamic()
+      worker.close()
+      awaitPromptAck(worker, "__opfsClosedAck")
+      assertEquals("The OPFS worker is closed.", pending.awaitDynamic().error as String)
+      worker.releaseFactory()
+      assertEquals(0, worker.stats().awaitDynamic().pools as Int)
+    }
+
+  @Test
+  fun pauseDuringPoolInstallationWaitsForItsHandlesToBeReleased() =
+    withWorker("PauseOnHidden", js("({holdPool: true})")) { worker ->
+      worker.resume()
+      worker.event("pool").awaitDynamic()
+      var paused = false
+      val ack = worker.control("__opfsPausedAck")
+      ack.then<Unit> { paused = true }
+      worker.pause()
+      worker.stats().awaitDynamic()
+      assertFalse(paused)
+      worker.releasePool()
+      withTimeout(1_000) { ack.await() }
+      worker.event("pause-vfs").awaitDynamic()
+    }
+
+  @Test
+  fun sharedModePreservesHealthyFollowersAndYieldsToAHealthyCandidate() =
     withWorker("Shared", js("({importFailures: 6})")) { broken ->
       broken.event("import").awaitDynamic()
       withWorkerFixture("Shared", js("({})")) { healthy ->
         val brokenRequest = broken.open()
         val healthyRequest = healthy.open()
         assertEquals("fixture import failed", brokenRequest.awaitDynamic().error as String)
-        assertEquals("fixture import failed", healthyRequest.awaitDynamic().error as String)
+        assertNotNull(healthyRequest.awaitDynamic().data)
         assertNotNull(healthy.open().awaitDynamic().data)
         assertNotNull(broken.open().awaitDynamic().data)
         assertEquals(1, healthy.stats().awaitDynamic().pools as Int)
@@ -253,7 +366,7 @@ class OpfsWorkerInitRetryTest {
     }
 
   @Test
-  fun failedReplacementRejectsAlreadyForwardedRequests() =
+  fun failedReplacementPreservesOtherTabsForwardedRequests() =
     withWorker("Shared", js("({holdSharedRequests: true})")) { leader ->
       assertNotNull(leader.open().awaitDynamic().data)
       withWorkerFixture("Shared", js("({importFailures: 6})")) { broken ->
@@ -264,10 +377,89 @@ class OpfsWorkerInitRetryTest {
           leader.event("forwarded").awaitDynamic()
           leader.dispose()
           assertEquals("fixture import failed", brokenRequest.awaitDynamic().error as String)
-          assertEquals("fixture import failed", healthyRequest.awaitDynamic().error as String)
+          assertNotNull(healthyRequest.awaitDynamic().data)
           assertNotNull(healthy.open().awaitDynamic().data)
           assertNotNull(broken.open().awaitDynamic().data)
         }
+      }
+    }
+
+  @Test
+  fun permanentSharedFailureStopsWhileIdleAndRetriesOnlyOnANewCall() =
+    withWorker("Shared", js("({factoryFailures: 1000, timerCapMs: 10})")) { worker ->
+      assertEquals("fixture wasm failed", worker.open().awaitDynamic().error as String)
+      delay(150)
+      assertEquals(6, worker.stats().awaitDynamic().factories as Int)
+      val first = worker.open()
+      val second = worker.open()
+      assertEquals("fixture wasm failed", first.awaitDynamic().error as String)
+      assertEquals("fixture wasm failed", second.awaitDynamic().error as String)
+      delay(150)
+      assertEquals(12, worker.stats().awaitDynamic().factories as Int)
+    }
+
+  @Test
+  fun allBrokenSharedCandidatesFailTheirOwnCallsAndThenStop() =
+    withWorker("Shared", js("({importFailures: 1000, timerCapMs: 10})")) { first ->
+      first.event("import").awaitDynamic()
+      withWorkerFixture("Shared", js("({importFailures: 1000, timerCapMs: 10})")) { second ->
+        val firstCall = first.open()
+        val secondCall = second.open()
+        assertEquals("fixture import failed", firstCall.awaitDynamic().error as String)
+        assertEquals("fixture import failed", secondCall.awaitDynamic().error as String)
+        delay(150)
+        assertEquals(6, first.stats().awaitDynamic().imports as Int)
+        assertEquals(6, second.stats().awaitDynamic().imports as Int)
+      }
+    }
+
+  @Test
+  fun retryAlreadyServedByAPeerStaysIdleAndANewCallStillRecovers() =
+    withWorker("Shared", js("({factoryFailures: 6})")) { recovering ->
+      recovering.event("leader-lock").awaitDynamic()
+      assertEquals("fixture wasm failed", recovering.open().awaitDynamic().error as String)
+      withWorkerFixture("Shared", js("({})")) { peer ->
+        assertNotNull(peer.open().awaitDynamic().data)
+        assertNotNull(recovering.open().awaitDynamic().data)
+        peer.close()
+        awaitPromptAck(peer, "__opfsClosedAck")
+        recovering.event("leader-lock").awaitDynamic()
+        assertEquals(6, recovering.stats().awaitDynamic().factories as Int)
+        assertNotNull(recovering.open().awaitDynamic().data)
+        assertEquals(7, recovering.stats().awaitDynamic().factories as Int)
+      }
+    }
+
+  @Test
+  fun staleCandidateFailureCannotReportASuccessfulWriteAsFailed() = withWorker("Shared") { leader ->
+    assertNotNull(leader.open().awaitDynamic().data)
+    withWorkerFixture("Shared", js("({})")) { follower ->
+      val statementId = follower.prepareWrite().awaitDynamic() as Int
+      leader.configure(js("({holdSharedResponses: true})")).awaitDynamic()
+      var replied = false
+      val pending = follower.write(statementId)
+      pending.then<Unit> { replied = true }
+      leader.event("write").awaitDynamic()
+      leader.event("response-held").awaitDynamic()
+      follower.staleFailure().awaitDynamic()
+      follower.stats().awaitDynamic()
+      assertFalse(replied)
+      leader.releaseResponses()
+      assertNotNull(pending.awaitDynamic().data)
+      assertEquals(1, leader.stats().awaitDynamic().writes as Int)
+    }
+  }
+
+  @Test
+  fun closingSharedPreparationYieldsTheLeaderLockBeforeItSettles() =
+    withWorker("Shared", js("({holdFactory: true})")) { preparing ->
+      preparing.event("factory").awaitDynamic()
+      preparing.close()
+      awaitPromptAck(preparing, "__opfsClosedAck")
+      withWorkerFixture("Shared", js("({})")) { healthy ->
+        assertNotNull(healthy.open().awaitDynamic().data)
+        preparing.releaseFactory()
+        assertEquals(0, preparing.stats().awaitDynamic().pools as Int)
       }
     }
 
