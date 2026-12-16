@@ -207,7 +207,7 @@ class OpfsWorkerInitRetryTest {
     withWorker("PauseOnHidden", js("({poolFailures: 12, poolErrorName: 'NoModificationAllowedError'})")) { worker ->
       var replied = false
       val pending = worker.open()
-      pending.then<Unit> { replied = true }
+      val _ = pending.then<Unit> { replied = true }
       worker.resume()
       worker.control("__opfsResumeFailed").awaitDynamic()
       worker.stats().awaitDynamic()
@@ -236,7 +236,7 @@ class OpfsWorkerInitRetryTest {
       worker.event("pool").awaitDynamic()
       var closed = false
       val ack = worker.control("__opfsClosedAck")
-      ack.then<Unit> { closed = true }
+      val _ = ack.then<Unit> { closed = true }
       worker.close()
       worker.stats().awaitDynamic()
       assertFalse(closed)
@@ -341,7 +341,7 @@ class OpfsWorkerInitRetryTest {
       worker.event("pool").awaitDynamic()
       var paused = false
       val ack = worker.control("__opfsPausedAck")
-      ack.then<Unit> { paused = true }
+      val _ = ack.then<Unit> { paused = true }
       worker.pause()
       worker.stats().awaitDynamic()
       assertFalse(paused)
@@ -438,7 +438,7 @@ class OpfsWorkerInitRetryTest {
       leader.configure(js("({holdSharedResponses: true})")).awaitDynamic()
       var replied = false
       val pending = follower.write(statementId)
-      pending.then<Unit> { replied = true }
+      val _ = pending.then<Unit> { replied = true }
       leader.event("write").awaitDynamic()
       leader.event("response-held").awaitDynamic()
       follower.staleFailure().awaitDynamic()
