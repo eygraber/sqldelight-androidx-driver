@@ -5,6 +5,7 @@ fun main() {
 }
 
 internal fun drainQueuedDriverMessages() {
+  if(closeRequested) return
   while(queuedDriverMessages.isNotEmpty()) {
     val e = queuedDriverMessages.removeAt(0)
     routeDriverMessage(e)
@@ -38,6 +39,7 @@ private fun requestClose() {
     multiTabMode == "PauseOnHidden" -> finishClose()
     else -> whenLocalSqliteInitSettled(::finishClose)
   }
+  cancelLocalSqliteInit()
 }
 
 private fun finishClose() {
@@ -63,7 +65,7 @@ private fun rejectAfterClose(data: dynamic) {
   if(isObject(data) && isObject(data.id)) replyError(data.id, CLOSED_MESSAGE)
 }
 
-private fun errorMessage(err: dynamic): String {
+internal fun errorMessage(err: dynamic): String {
   val message: dynamic = if(isObject(err)) err.message else null
   return if(isObject(message)) message.unsafeCast<String>() else "$err"
 }
@@ -156,6 +158,9 @@ private fun onResumeFailed(err: dynamic) {
     controlPorts.forEach(::controlPortAck)
     return
   }
+  // Another tab holding SAH handles is normal contention. The orchestrator retries while
+  // visible, so preserve these queries until the holder yields; other init failures reject them.
+  if(!isObject(err) || err.name != "NoModificationAllowedError") failQueuedDriverMessages(err)
   controlPorts.forEach { controlPortResumeFailed(it, errorMessage(err)) }
 }
 
@@ -192,11 +197,12 @@ private fun onInit(init: dynamic) {
 
 private fun onPauseRequested() {
   when {
-    // The resume chain is mid-flight and will claim SAH handles when it settles. Defer the
-    // pause work AND the ack until then — the orchestrator releases the Web Lock on ack, and
-    // releasing it before our handles are actually released would let another tab claim the
-    // pool while we're claiming it too.
-    multiTabMode == "PauseOnHidden" && pauseState == PauseState.Resuming -> pendingPause = true
+    // Preparation can detach immediately. If pool installation or unpause is active, defer
+    // the ack until its handles have been released, before yielding the foreground Web Lock.
+    multiTabMode == "PauseOnHidden" && pauseState == PauseState.Resuming -> {
+      pendingPause = true
+      cancelLocalSqliteInit()
+    }
     multiTabMode == "PauseOnHidden" && pauseState == PauseState.Live ->
       if(anyLocalDbInTransaction()) pendingPause = true else completePause()
     else -> controlPorts.forEach(::controlPortAck)
@@ -235,8 +241,10 @@ private fun onResumeRequested() {
 
 private fun routeOrQueueDriverMessage(e: MessageEventLike) {
   when {
-    multiTabMode == "Shared" ->
+    multiTabMode == "Shared" -> {
       if(acceptingDriverMessages) routeDriverMessage(e) else queuedDriverMessages.add(e)
+      ensureSharedLeader()
+    }
     multiTabMode == "PauseOnHidden" ->
       if(pauseState != PauseState.Live) pausedQueue.add(e) else routeDriverMessage(e)
     poolUtil == null -> {
@@ -251,6 +259,7 @@ private fun routeOrQueueDriverMessage(e: MessageEventLike) {
 }
 
 private fun onLocalInitFailed(err: dynamic) {
+  if(closeRequested) return
   consoleErrorWith("sqldelight-androidx-opfs-worker: failed to initialize sqlite3", err)
   failQueuedDriverMessages(err)
 }

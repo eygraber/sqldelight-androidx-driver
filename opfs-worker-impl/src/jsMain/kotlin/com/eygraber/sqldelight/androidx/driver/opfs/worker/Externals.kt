@@ -54,8 +54,10 @@ internal fun thenAccept(
   js("promise.then(onFulfilled, onRejected)")
 }
 
-internal fun setTimeout(ms: Int, callback: () -> Unit) {
-  js("setTimeout(callback, ms)")
+internal fun setTimeout(ms: Int, callback: () -> Unit): Int = js("setTimeout(callback, ms)")
+
+internal fun clearTimeout(timer: Int) {
+  js("clearTimeout(timer)")
 }
 
 internal fun newTabId(): String = js(
@@ -166,7 +168,7 @@ internal fun newOpfsSAHPoolDb(poolUtil: dynamic, fileName: String): dynamic = js
 )
 
 internal fun installSqlite3(mod: dynamic, wasmUrl: String): Promise<dynamic> = js(
-  """mod.default({ locateFile: (path) => path === 'sqlite3.wasm' ? wasmUrl : path })""",
+  """Promise.resolve().then(() => mod.default({ locateFile: (path) => path === 'sqlite3.wasm' ? wasmUrl : path }))""",
 )
 
 internal fun bindParameterCount(sqlite3: dynamic, stmt: dynamic): Int = js(
